@@ -4,6 +4,8 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from typing import Literal
 
+import replicate_client
+
 app = FastAPI(
     title="JAY AI CINEMA X PRO MAX",
     version="5.0",
@@ -85,7 +87,8 @@ def generate_movie(request: MovieRequest):
         "description": request.description,
         "status": "PLAN_CREATED",
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "video_url": None
+        "video_url": None,
+        "prediction_id": None
     }
 
     jobs[movie_id] = job
@@ -94,8 +97,31 @@ def generate_movie(request: MovieRequest):
         "success": True,
         "message": "Movie production plan created",
         "movie": job,
-        "next_step": "Connect a real AI video generation API"
+        "next_step": f"POST /movies/{movie_id}/render to start real video generation"
     }
+
+def _refresh_from_replicate(job):
+    """Update a job's status/video_url from Replicate if a render is in progress."""
+    if not job.get("prediction_id"):
+        return
+    if job["status"] in ("COMPLETED", "FAILED"):
+        return
+
+    try:
+        prediction = replicate_client.get_prediction(job["prediction_id"])
+    except Exception:
+        return
+
+    status = prediction.get("status")
+    if status == "succeeded":
+        job["video_url"] = prediction.get("output")
+        job["status"] = "COMPLETED"
+    elif status == "failed":
+        job["status"] = "FAILED"
+        job["error"] = prediction.get("error")
+    else:
+        job["status"] = "RENDERING"
+
 
 @app.get("/jobs/{movie_id}")
 def get_job(movie_id: str):
@@ -106,7 +132,48 @@ def get_job(movie_id: str):
             detail="Movie job not found"
         )
 
-    return jobs[movie_id]
+    job = jobs[movie_id]
+    _refresh_from_replicate(job)
+    return job
+
+
+@app.post("/movies/{movie_id}/render")
+def render_movie(movie_id: str):
+    """Start real video generation on Replicate for an existing movie plan."""
+
+    if movie_id not in jobs:
+        raise HTTPException(
+            status_code=404,
+            detail="Movie job not found"
+        )
+
+    job = jobs[movie_id]
+    prompt = (
+        f"{job['title']}. {job['description']}. "
+        f"Style: {job['style']}. Language: {job['language']}."
+    )
+
+    try:
+        prediction = replicate_client.create_prediction(prompt)
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Replicate request failed: {e}"
+        )
+
+    job["prediction_id"] = prediction.get("id")
+    job["status"] = "RENDERING"
+
+    return {
+        "success": True,
+        "message": "Video rendering started on Replicate",
+        "movie_id": movie_id,
+        "prediction_id": job["prediction_id"],
+        "status": job["status"],
+        "next_step": f"Poll GET /jobs/{movie_id} until status is COMPLETED"
+    }
 
 @app.get("/movies")
 def list_movies():
